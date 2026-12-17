@@ -1,0 +1,324 @@
+name: CI/CD - 09-weather-logger
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: weather-logger-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ramjidabhi/09-weather-logger
+  APP_PORT: "8009"
+  PROJECT_SLUG: 09-weather-logger
+  DEPLOY_DIR: D:\devops\20projects\09-weather-logger
+
+jobs:
+  ci-code-check:
+    name: CI - Python Syntax, Lint & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies & tooling
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install ruff pytest
+
+      - name: Syntax check all Python files
+        run: python -m compileall -q .
+
+      - name: Check critical monitoring hook exists
+        run: |
+          test -f app.py
+          test -f monitoring.py
+          grep -q "monitoring" app.py
+
+      - name: Lint (Ruff - fail on critical errors)
+        run: ruff check . --select E9,F63,F7,F82
+
+      - name: Run pytest (if tests exist)
+        run: |
+          if [ -d tests ] || find . -maxdepth 2 -name "test_*.py" | grep -q .; then
+            pytest -q
+          else
+            echo "No pytest test files found yet; skipping."
+          fi
+
+  validate-monitoring:
+    name: CI - Validate Prometheus & Grafana Configs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate JSON files (Grafana dashboard & File-SD targets)
+        run: |
+          set -e
+          find monitoring -name "*.json" | while read -r f; do
+            echo "Checking JSON: $f"
+            python3 -m json.tool "$f" > /dev/null
+          done
+
+      - name: Validate Prometheus alert rules with promtool
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "${{ github.workspace }}/monitoring/prometheus/rules:/rules:ro" \
+            prom/prometheus:latest \
+            check rules /rules/09-weather-logger.yml
+
+  build-scan-smoke-push:
+    name: Build, Scan, Smoke Test & Push Image
+    runs-on: ubuntu-latest
+    needs: [ci-code-check, validate-monitoring]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: 09_weather_logger
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d 09_weather_logger"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set lowercase image tags
+        id: meta
+        run: |
+          IMG="${REGISTRY}/$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          echo "sha_tag=${IMG}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=${IMG}:latest" >> "$GITHUB_OUTPUT"
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --pull \
+            -t "${{ steps.meta.outputs.sha_tag }}" \
+            -t "${{ steps.meta.outputs.latest_tag }}" \
+            .
+
+      - name: Trivy vulnerability scan (HIGH/CRITICAL, fixed only)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 0 \
+            "${{ steps.meta.outputs.sha_tag }}"
+
+      - name: Smoke test container with PostgreSQL & /metrics check
+        run: |
+          set -e
+          docker run -d --name smoke_weather_app \
+            --network host \
+            -e PORT="${APP_PORT}" \
+            -e FLASK_ENV=production \
+            -e DB_HOST=127.0.0.1 \
+            -e DB_PORT=5432 \
+            -e DB_NAME=09_weather_logger \
+            -e DB_USER=postgres \
+            -e DB_PASSWORD=ci_test_password \
+            -e POSTGRES_HOST=127.0.0.1 \
+            -e POSTGRES_DB=09_weather_logger \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=ci_test_password \
+            -e DATABASE_URL="postgresql://postgres:ci_test_password@127.0.0.1:5432/09_weather_logger" \
+            -e SQLALCHEMY_DATABASE_URI="postgresql://postgres:ci_test_password@127.0.0.1:5432/09_weather_logger" \
+            "${{ steps.meta.outputs.sha_tag }}"
+
+          echo "Waiting for app on http://127.0.0.1:${APP_PORT}..."
+          OK=0
+          for i in $(seq 1 20); do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${APP_PORT}/" || true)
+            METRICS_CODE=$(curl -s -o /tmp/metrics.txt -w "%{http_code}" "http://127.0.0.1:${APP_PORT}/metrics" || true)
+            if [[ "$HTTP_CODE" =~ ^(200|301|302)$ && "$METRICS_CODE" == "200" ]]; then
+              if grep -qE "process_|http_" /tmp/metrics.txt; then
+                echo "Smoke test PASSED (HTTP=$HTTP_CODE, /metrics=$METRICS_CODE)"
+                OK=1
+                break
+              fi
+            fi
+            sleep 2
+          done
+
+          if [ "$OK" -ne 1 ]; then
+            echo "Smoke test FAILED. Container logs:"
+            docker logs smoke_weather_app
+            exit 1
+          fi
+
+      - name: Cleanup smoke test container
+        if: always()
+        run: docker rm -f smoke_weather_app || true
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push immutable SHA and latest tags to GHCR
+        if: github.event_name != 'pull_request'
+        run: |
+          docker push "${{ steps.meta.outputs.sha_tag }}"
+          docker push "${{ steps.meta.outputs.latest_tag }}"
+
+  deploy-and-sync-monitoring:
+    name: CD - Deploy App & Sync Monitoring
+    runs-on: [self-hosted, windows]
+    needs: build-scan-smoke-push
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout repository (for monitoring configs & compose override)
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull new image & rolling update web service
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ImageSha = "ghcr.io/$($env:IMAGE_NAME.ToLower()):${{ github.sha }}"
+          $DeployDir = $env:DEPLOY_DIR
+
+          Copy-Item -Path "$env:GITHUB_WORKSPACE\docker-compose.prod.yml" -Destination "$DeployDir\docker-compose.prod.yml" -Force
+
+          $env:APP_IMAGE = $ImageSha
+          Push-Location $DeployDir
+          try {
+              docker compose -f docker-compose.yml -f docker-compose.prod.yml pull web
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build --remove-orphans web
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+              Pop-Location
+          }
+
+          docker image prune -f | Out-Null
+
+      - name: Verify live app & /metrics endpoint
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Base = "http://127.0.0.1:$($env:APP_PORT)"
+          $Healthy = $false
+
+          for ($i = 0; $i -lt 25; $i++) {
+              try {
+                  $AppResp = Invoke-WebRequest -Uri "$Base/" -UseBasicParsing -TimeoutSec 3
+                  $MetResp = Invoke-WebRequest -Uri "$Base/metrics" -UseBasicParsing -TimeoutSec 3
+                  if ($AppResp.StatusCode -in @(200, 301, 302) -and $MetResp.StatusCode -eq 200 -and $MetResp.Content -match "process_") {
+                      Write-Host "App & /metrics healthy (HTTP $($AppResp.StatusCode), /metrics 200)"
+                      $Healthy = $true
+                      break
+                  }
+              } catch {}
+              Start-Sleep -Seconds 2
+          }
+
+          if (-not $Healthy) {
+              Write-Host "Health check failed. Recent app logs:"
+              docker logs --tail 60 09_weather_logger_app
+              exit 1
+          }
+
+      - name: Sync Prometheus/Grafana configs & verify scrape target UP
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Convert-DockerPath {
+              param([string]$Path)
+              if ($Path -match '^/(?:run/desktop/mnt/host|host_mnt)/([a-zA-Z])/(.*)$') {
+                  return ($Matches[1].ToUpper() + ":\" + ($Matches[2] -replace '/', '\'))
+              }
+              return $Path
+          }
+
+          $PromName = (docker ps --format "{{.Names}}" | Where-Object { $_ -match "prom" } | Select-Object -First 1)
+          $GrafName = (docker ps --format "{{.Names}}" | Where-Object { $_ -match "graf" } | Select-Object -First 1)
+          if (-not $PromName -or -not $GrafName) {
+              Write-Host "Prometheus/Grafana containers not running; skipping sync."
+              exit 0
+          }
+
+          $PromMounts = docker inspect $PromName --format "{{json .Mounts}}" | ConvertFrom-Json
+          $PromMount  = $PromMounts | Where-Object { $_.Destination -like "/etc/prometheus*" -and $_.Type -eq "bind" } | Sort-Object { $_.Destination.Length } | Select-Object -First 1
+          if (-not $PromMount) {
+              Write-Host "No bind mount found on $PromName; skipping sync."
+              exit 0
+          }
+
+          $Active = ((Convert-DockerPath $PromMount.Source) -replace '[\\/]prometheus([\\/].*)?$', '').TrimEnd('\', '/')
+          Write-Host "Active monitoring stack: $Active"
+
+          $RuleSrc = "$env:GITHUB_WORKSPACE\monitoring\prometheus\rules\09-weather-logger.yml"
+          $RuleDst = Join-Path $Active "prometheus\projects\rules\09-weather-logger.yml"
+          New-Item -ItemType Directory -Force -Path (Split-Path $RuleDst) | Out-Null
+          Copy-Item $RuleSrc $RuleDst -Force
+
+          $TgtSrc = "$env:GITHUB_WORKSPACE\monitoring\prometheus\targets\09-weather-logger.json"
+          $TgtDst = Join-Path $Active "prometheus\targets\09-weather-logger.json"
+          New-Item -ItemType Directory -Force -Path (Split-Path $TgtDst) | Out-Null
+          Copy-Item $TgtSrc $TgtDst -Force
+
+          $DashSrc = "$env:GITHUB_WORKSPACE\monitoring\grafana\09-weather-logger-umb.dashboard.json"
+          $DashDst = Join-Path $Active "grafana\provisioning\dashboards\09-weather-logger-umb.dashboard.json"
+          $OldHash = if (Test-Path $DashDst) { (Get-FileHash $DashDst).Hash } else { "" }
+          $NewHash = (Get-FileHash $DashSrc).Hash
+          if ($OldHash -ne $NewHash) {
+              New-Item -ItemType Directory -Force -Path (Split-Path $DashDst) | Out-Null
+              Copy-Item $DashSrc $DashDst -Force
+              Write-Host "Dashboard changed; restarting $GrafName..."
+              docker restart $GrafName | Out-Null
+          }
+
+          docker exec $PromName promtool check config /etc/prometheus/prometheus.yml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Invoke-WebRequest -Method Post -Uri "http://127.0.0.1:9090/-/reload" -UseBasicParsing -TimeoutSec 10 | Out-Null
+          Start-Sleep -Seconds 15
+
+          $Targets = (Invoke-RestMethod -Uri "http://127.0.0.1:9090/api/v1/targets" -TimeoutSec 10).data.activeTargets
+          $Match = $Targets | Where-Object { $_.labels.project_id -eq $env:PROJECT_SLUG }
+          if (-not $Match -or ($Match | Where-Object { $_.health -ne "up" })) {
+              Write-Host "WARNING: Target $($env:PROJECT_SLUG) not UP yet:"
+              $Match | Select-Object scrapeUrl, health, lastError | Format-Table -AutoSize
+          } else {
+              Write-Host "Prometheus target $($env:PROJECT_SLUG) is UP."
+          }

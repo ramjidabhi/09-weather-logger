@@ -1,0 +1,18 @@
+[
+  {
+    "targets": [
+      "host.docker.internal:8009"
+    ],
+    "labels": {
+      "project_id": "09-weather-logger",
+      "project_name": "09-weather-logger",
+      "app": "09-weather-logger",
+      "environment": "development",
+      "runtime": "python",
+      "database": "postgresql",
+      "managed_by": "universal-monitoring-builder",
+      "component": "application",
+      "__metrics_path__": "/metrics"
+    }
+  }
+]

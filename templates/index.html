@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Weather Query & Logger</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen py-10 px-4 font-sans">
+  <div class="max-w-2xl mx-auto space-y-6">
+    <!-- Header -->
+    <div class="flex items-center justify-between bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
+      <div>
+        <h1 class="text-2xl font-bold tracking-tight text-white flex items-center gap-2">
+          <span>🌦️</span> Weather Logger
+        </h1>
+        <p class="text-xs text-slate-400 mt-1">Python (Flask) + PostgreSQL Database</p>
+      </div>
+      <span class="px-3 py-1 bg-sky-500/10 text-sky-400 border border-sky-500/20 rounded-full text-xs font-semibold">
+        Port 8009
+      </span>
+    </div>
+
+    <!-- Search City Form -->
+    <div class="bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl">
+      <form id="weatherForm" class="flex gap-3">
+        <input type="text" id="cityName" placeholder="Enter city name (e.g. Tokyo, London, Paris, New York)" required
+          class="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:ring-2 focus:ring-sky-500" />
+        <button type="submit"
+          class="bg-sky-600 hover:bg-sky-500 text-white font-medium text-sm px-6 py-2.5 rounded-xl transition shadow-lg shadow-sky-600/20 shrink-0">
+          Check Weather
+        </button>
+      </form>
+    </div>
+
+    <!-- Latest Result Highlight -->
+    <div id="latestHighlight" class="hidden bg-gradient-to-r from-sky-900/40 to-indigo-900/40 border border-sky-700/40 p-6 rounded-2xl shadow-xl">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 id="highlightCity" class="text-2xl font-bold text-white">City</h2>
+          <p id="highlightCondition" class="text-sm text-sky-300 mt-0.5">Condition</p>
+        </div>
+        <div class="text-right">
+          <p id="highlightTemp" class="text-3xl font-extrabold text-white">0°C</p>
+          <p id="highlightHumidity" class="text-xs text-slate-400 mt-1">Humidity: 0%</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- History Log -->
+    <div class="bg-slate-900 border border-slate-800 p-6 rounded-2xl shadow-xl space-y-4">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-300">Query History (PostgreSQL)</h2>
+        <span id="logCount" class="text-xs text-slate-500">0 logs</span>
+      </div>
+      <ul id="logList" class="space-y-3">
+        <!-- Rendered via JS -->
+      </ul>
+    </div>
+  </div>
+
+  <script>
+    async function loadLogs() {
+      try {
+        const res = await fetch('/api/weather');
+        const logs = await res.json();
+        const list = document.getElementById('logList');
+        list.innerHTML = '';
+        document.getElementById('logCount').innerText = `${logs.length} logged queries`;
+
+        if (!logs || logs.length === 0) {
+          list.innerHTML = `<li class="py-8 text-center text-slate-500 text-sm">No weather queries logged yet.</li>`;
+          return;
+        }
+
+        logs.forEach(l => {
+          const li = document.createElement('li');
+          li.className = 'flex items-center justify-between p-3.5 bg-slate-950 border border-slate-800/80 rounded-xl';
+          li.innerHTML = `
+            <div>
+              <p class="text-sm font-semibold text-slate-200">${escapeHtml(l.city)}</p>
+              <p class="text-xs text-slate-500">${escapeHtml(l.condition)} • Humidity ${l.humidity}% • ${new Date(l.queried_at).toLocaleTimeString()}</p>
+            </div>
+            <span class="text-lg font-bold text-sky-400 font-mono">${parseFloat(l.temp_c).toFixed(1)}°C</span>
+          `;
+          list.appendChild(li);
+        });
+      } catch (err) {
+        console.error('Error loading logs:', err);
+      }
+    }
+
+    document.getElementById('weatherForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('cityName');
+      const city = input.value.trim();
+      if (!city) return;
+
+      const res = await fetch('/api/weather', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ city })
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        document.getElementById('latestHighlight').classList.remove('hidden');
+        document.getElementById('highlightCity').innerText = data.city;
+        document.getElementById('highlightCondition').innerText = data.condition;
+        document.getElementById('highlightTemp').innerText = `${parseFloat(data.temp_c).toFixed(1)}°C`;
+        document.getElementById('highlightHumidity').innerText = `Humidity: ${data.humidity}%`;
+        input.value = '';
+        loadLogs();
+      }
+    });
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.innerText = text;
+      return div.innerHTML;
+    }
+
+    loadLogs();
+  </script>
+</body>
+</html>

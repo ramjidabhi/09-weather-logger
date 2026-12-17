@@ -1,0 +1,3 @@
+services:
+  web:
+    image: ${APP_IMAGE:-ghcr.io/ramjidabhi/09-weather-logger:latest}
